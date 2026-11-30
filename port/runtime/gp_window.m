@@ -117,6 +117,7 @@ typedef struct {
     NSWindow *ns;
     GPView *view;
     CAMetalLayer *layer;
+    bool fullscreen;                                 /* the game's borderless window, covering the screen */
 } gwin;
 
 #define MAX_WINDOWS 16
@@ -147,6 +148,69 @@ void gp_display_size(uint32_t *w, uint32_t *h)
     NSScreen *sc = NSScreen.mainScreen;
     CGFloat k = sc.backingScaleFactor;
     *w = (uint32_t)(sc.frame.size.width * k); *h = (uint32_t)(sc.frame.size.height * k);
+}
+
+/* Full screen: the launcher's "Fullscreen" preference (on unless turned off), or GP_FULLSCREEN = 0 or 1.
+   It applies to the game's borderless window, which is what F.E.A.R. creates for full-screen play. */
+static bool want_fullscreen(void)
+{
+    const char *e = getenv("GP_FULLSCREEN");
+    if (e) return e[0] == '1';
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    return [d objectForKey:@"Fullscreen"] ? [d boolForKey:@"Fullscreen"] : YES;
+}
+
+/* The game's coordinates are its window's pixels (Win32 screen space: window at w->x, w->y, w->w x w->h). AppKit
+   and CGWarpMouseCursorPosition use points, and the picture may be scaled and letterboxed in the window, so the
+   pointer is mapped through the window's real frame. Global points here have a top-left origin, as CG uses. */
+static bool picture_rect(gwin *w, CGFloat *ox, CGFloat *oy, CGFloat *sx, CGFloat *sy)
+{
+    if (!w || !w->ns || w->w <= 0 || w->h <= 0) return false;
+    NSRect c = [w->ns contentRectForFrameRect:w->ns.frame];
+    CGFloat main_h = NSScreen.screens.firstObject.frame.size.height;
+    *sx = c.size.width / w->w; *sy = c.size.height / w->h;
+    CGFloat top = main_h - NSMaxY(c);
+    *ox = c.origin.x; *oy = top;
+    if (w->fullscreen) {                             /* aspect kept: black bars on the long sides */
+        CGFloat s = fmin(*sx, *sy);
+        *ox += (c.size.width - w->w * s) / 2; *oy += (c.size.height - w->h * s) / 2;
+        *sx = *sy = s;
+    }
+    return true;
+}
+static CGPoint game_to_global(int32_t gx, int32_t gy)
+{
+    gwin *w = win(game_hwnd);
+    CGFloat ox, oy, sx, sy;
+    if (!picture_rect(w, &ox, &oy, &sx, &sy)) return CGPointMake(gx, gy);
+    return CGPointMake(ox + (gx - w->x) * sx, oy + (gy - w->y) * sy);
+}
+static void global_to_game(CGPoint p, int32_t *gx, int32_t *gy)
+{
+    gwin *w = win(game_hwnd);
+    CGFloat ox, oy, sx, sy;
+    if (!picture_rect(w, &ox, &oy, &sx, &sy)) { *gx = (int32_t)p.x; *gy = (int32_t)p.y; return; }
+    *gx = w->x + (int32_t)lround((p.x - ox) / sx);
+    *gy = w->y + (int32_t)lround((p.y - oy) / sy);
+}
+
+/* Pointer capture: while the game window is in front and the game hides the pointer or clips it, macOS stops
+   moving the pointer at all (the game reads relative motion from the events), so it can't drift out of the
+   window onto the wallpaper or another app. */
+static int32_t cursor_count;
+static bool clip_requested, game_key;
+static void update_capture(void)
+{
+    if (gp_headless()) return;
+    static bool captured;
+    bool want = game_key && (clip_requested || cursor_count < 0);
+    if (want == captured) return;
+    captured = want;
+    CGAssociateMouseAndMouseCursorPosition(want ? false : true);
+    if (want) {                                      /* park it in the middle of the picture */
+        gwin *w = win(game_hwnd);
+        if (w) CGWarpMouseCursorPosition(game_to_global(w->x + w->w / 2, w->y + w->h / 2));
+    }
 }
 
 uint32_t gp_game_hwnd(void) { return game_hwnd; }
@@ -263,8 +327,26 @@ static void key_event(uint32_t vk, uint32_t scan, bool extended, bool down, uint
 @end
 @implementation GPWindowDelegate
 - (BOOL)windowShouldClose:(NSWindow *)sender { (void)sender; if (game_hwnd) post(game_hwnd, WM_CLOSE, 0, 0); return NO; }
-- (void)windowDidBecomeKey:(NSNotification *)n { (void)n; if (game_hwnd) { post(game_hwnd, WM_ACTIVATEAPP, 1, 0); post(game_hwnd, WM_ACTIVATE, 1, 0); } }
-- (void)windowDidResignKey:(NSNotification *)n { (void)n; if (game_hwnd) { post(game_hwnd, WM_ACTIVATE, 0, 0); post(game_hwnd, WM_ACTIVATEAPP, 0, 0); } }
+- (void)windowDidBecomeKey:(NSNotification *)n
+{
+    gwin *g = win(game_hwnd);
+    if (g && g->ns == n.object) {
+        game_key = true;
+        if (g->fullscreen) NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+        update_capture();
+    }
+    if (game_hwnd) { post(game_hwnd, WM_ACTIVATEAPP, 1, 0); post(game_hwnd, WM_ACTIVATE, 1, 0); }
+}
+- (void)windowDidResignKey:(NSNotification *)n
+{
+    gwin *g = win(game_hwnd);
+    if (g && g->ns == n.object) {
+        game_key = false;
+        update_capture();
+        if (g->fullscreen) NSApp.presentationOptions = NSApplicationPresentationDefault;
+    }
+    if (game_hwnd) { post(game_hwnd, WM_ACTIVATE, 0, 0); post(game_hwnd, WM_ACTIVATEAPP, 0, 0); }
+}
 @end
 static GPWindowDelegate *delegate;
 
@@ -449,8 +531,11 @@ static uint32_t CreateWindowExA_(gp_thread *t)
         app_init();
         NSWindowStyleMask sm = (w->style & 0x00C00000u) ? (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable)
                                                          : NSWindowStyleMaskBorderless;
+        w->fullscreen = w->hwnd == game_hwnd && sm == NSWindowStyleMaskBorderless && want_fullscreen();
         NSSize pts = fit_points(w->w, w->h);
-        w->ns = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, pts.width, pts.height) styleMask:sm backing:NSBackingStoreBuffered defer:NO];
+        NSRect frame = w->fullscreen ? NSScreen.mainScreen.frame : NSMakeRect(0, 0, pts.width, pts.height);
+        pts = frame.size;
+        w->ns = [[NSWindow alloc] initWithContentRect:frame styleMask:sm backing:NSBackingStoreBuffered defer:NO];
         w->ns.title = [NSString stringWithCString:(gstr(A(2)) ? gstr(A(2)) : "F.E.A.R.") encoding:NSWindowsCP1252StringEncoding];
         w->ns.delegate = delegate;
         w->ns.acceptsMouseMovedEvents = YES;
@@ -458,7 +543,16 @@ static uint32_t CreateWindowExA_(gp_thread *t)
         w->view.wantsLayer = YES;
         w->layer = (CAMetalLayer *)w->view.layer;
         w->ns.contentView = w->view;
-        [w->ns center];
+        if (w->fullscreen) {
+            /* the picture keeps the game's shape; the rest of the screen is black */
+            w->ns.backgroundColor = NSColor.blackColor;
+            w->layer.contentsGravity = kCAGravityResizeAspect;
+            w->layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+            [w->ns setFrame:NSScreen.mainScreen.frame display:NO];
+            gp_log("full screen %.0fx%.0f points for a %dx%d game window", frame.size.width, frame.size.height, w->w, w->h);
+        } else {
+            [w->ns center];
+        }
     }
     /* creation messages, synchronously like Windows */
     gaddr cs = gp_heap_alloc(48, true);
@@ -573,7 +667,7 @@ static uint32_t SetWindowPos_(gp_thread *t)
     if (!(flags & 0x2)) { w->x = (int32_t)A(2); w->y = (int32_t)A(3); }    /* SWP_NOMOVE */
     if (!(flags & 0x1)) {                                                    /* SWP_NOSIZE */
         w->w = (int32_t)A(4); w->h = (int32_t)A(5);
-        if (w->ns) { [w->ns setContentSize:fit_points(w->w, w->h)]; [w->ns center]; }
+        if (w->ns && !w->fullscreen) { [w->ns setContentSize:fit_points(w->w, w->h)]; [w->ns center]; }
         post(A(0), WM_SIZE, 0, ((uint32_t)w->h << 16) | ((uint32_t)w->w & 0xffff));
     }
     if (flags & 0x40) { w->visible = true; if (w->ns) [w->ns makeKeyAndOrderFront:nil]; }   /* SWP_SHOWWINDOW */
@@ -683,8 +777,9 @@ static uint32_t GetCursorPos_(gp_thread *t)
     (void)t;
     int32_t x = 0, y = 0;
     if (!gp_headless()) {
-        NSPoint p = NSEvent.mouseLocation;
-        x = (int32_t)p.x; y = (int32_t)(NSScreen.screens[0].frame.size.height - p.y);   /* Win32: origin top-left */
+        NSPoint p = NSEvent.mouseLocation;                 /* bottom-left origin, points */
+        CGPoint top_left = CGPointMake(p.x, NSScreen.screens[0].frame.size.height - p.y);
+        global_to_game(top_left, &x, &y);                  /* to the game window's pixels */
     }
     wr32(A(0), (uint32_t)x); wr32(A(0) + 4, (uint32_t)y);
     return 1;
@@ -770,7 +865,6 @@ static uint32_t UnhookWindowsHookEx_(gp_thread *t) { (void)t; return 1; }
 static uint32_t CallNextHookEx_(gp_thread *t) { (void)t; return 0; }
 
 /* ------------------------------------------------------------ cursor */
-static int32_t cursor_count;
 static uint32_t ShowCursor_(gp_thread *t)
 {
     int32_t before = cursor_count;
@@ -778,6 +872,7 @@ static uint32_t ShowCursor_(gp_thread *t)
     if (!gp_headless()) {
         if (before >= 0 && cursor_count < 0) [NSCursor hide];
         if (before < 0 && cursor_count >= 0) [NSCursor unhide];
+        update_capture();
     }
     return (uint32_t)cursor_count;
 }
@@ -788,13 +883,15 @@ static uint32_t LoadImageA_(gp_thread *t) { return 0x00060000u | (A(1) & 0xffff)
 static uint32_t DestroyCursor_(gp_thread *t) { (void)t; return 1; }
 static uint32_t SetCursorPos_(gp_thread *t)
 {
-    /* the game recentres the pointer for mouse look; host relative motion comes from event deltas */
-    if (!gp_headless()) CGWarpMouseCursorPosition(CGPointMake((CGFloat)(int32_t)A(0), (CGFloat)(int32_t)A(1)));
+    /* the game recentres the pointer for mouse look; host relative motion comes from event deltas. Its
+       coordinates are the window's pixels: mapped to points so the pointer stays on the picture. */
+    if (!gp_headless()) CGWarpMouseCursorPosition(game_to_global((int32_t)A(0), (int32_t)A(1)));
     return 1;
 }
 static uint32_t ClipCursor_(gp_thread *t)
 {
-    if (!gp_headless()) CGAssociateMouseAndMouseCursorPosition(A(0) ? false : true);   /* clip = capture */
+    clip_requested = A(0) != 0;                       /* clip = capture (while the game window is in front) */
+    update_capture();
     return 1;
 }
 

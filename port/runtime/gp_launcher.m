@@ -197,7 +197,7 @@ static void current_resolution(int *w, int *h)
 @property (strong) NSWindow *window;
 @property (strong) NSTextField *gamePath;
 @property (strong) NSPopUpButton *resolution;
-@property (strong) NSButton *metalfx, *hdr, *playButton;
+@property (strong) NSButton *metalfx, *hdr, *fullscreen, *playButton;
 @property (copy) NSString *game;
 @property BOOL play;
 @end
@@ -277,7 +277,11 @@ static NSString *run_launcher_window(NSString *found_game)
     c.hdr.frame = NSMakeRect(24, 128, 472, 20);
     c.hdr.state = [d boolForKey:@"HDR"] ? NSControlStateValueOn : NSControlStateValueOff;
     [v addSubview:c.hdr];
-    NSTextField *note = label(@"Controller: plug in or pair an Xbox or PlayStation controller before you press Play. Its buttons are in gamepad.cfg.", NSMakeRect(24, 82, 472, 36), NO);
+    c.fullscreen = [NSButton checkboxWithTitle:@"Full screen (the game's own Windowed setting still gives a window)" target:nil action:nil];
+    c.fullscreen.frame = NSMakeRect(24, 100, 472, 20);
+    c.fullscreen.state = ([d objectForKey:@"Fullscreen"] == nil || [d boolForKey:@"Fullscreen"]) ? NSControlStateValueOn : NSControlStateValueOff;
+    [v addSubview:c.fullscreen];
+    NSTextField *note = label(@"Controller: plug in or pair an Xbox or PlayStation controller before you press Play. Its buttons are in gamepad.cfg.", NSMakeRect(24, 62, 472, 34), NO);
     note.textColor = NSColor.secondaryLabelColor; note.lineBreakMode = NSLineBreakByWordWrapping;
     [v addSubview:note];
 
@@ -299,6 +303,7 @@ static NSString *run_launcher_window(NSString *found_game)
     if (!c.play || !c.game) exit(0);
     [d setBool:c.metalfx.state == NSControlStateValueOn forKey:@"MetalFX"];
     [d setBool:c.hdr.state == NSControlStateValueOn forKey:@"HDR"];
+    [d setBool:c.fullscreen.state == NSControlStateValueOn forKey:@"Fullscreen"];
     [d setObject:c.game forKey:DEFAULTS_KEY];
     write_resolution(sizes[c.resolution.indexOfSelectedItem][0], sizes[c.resolution.indexOfSelectedItem][1]);
     return c.game;
