@@ -3,7 +3,8 @@
    MetalFX: spatial upscale of the back buffer to the window's pixel size (Apple's MetalFX, Metal 4).
    HDR:     F.E.A.R. renders standard-dynamic-range colour only, so this is an inverse tone map ("expanded SDR"): the
             drawable is extended-range linear and bright parts are stretched into the display's extra headroom.
-   Settings: the launcher's preferences (NSUserDefaults "MetalFX", "HDR"), or GP_METALFX / GP_HDR = 0 or 1.
+   Settings: the launcher's preferences (NSUserDefaults "MetalFX", "HDR", "MetalHUD"), or GP_METALFX / GP_HDR /
+   GP_METAL_HUD = 0 or 1.
    Live changes: another app (Sessionist's in-game menu) writes the preferences and posts the distributed
    notification "<bundle id>.settingsChanged"; the next frame re-reads them and reconfigures the layer. */
 #import <AppKit/AppKit.h>
@@ -43,10 +44,9 @@ void gp_present_reload_if_needed(CAMetalLayer *layer, uint32_t game_w, uint32_t 
 {
     if (!layer || !atomic_exchange(&settings_changed, false)) return;
     CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);   /* drop the cached copy of the preferences */
-    bool hdr = want_hdr, metalfx = want_metalfx;
     gp_present_setup(layer, game_w, game_h);
-    if (hdr != want_hdr || metalfx != want_metalfx)
-        gp_log("settings changed while running: MetalFX %s, HDR %s", want_metalfx ? "on" : "off", want_hdr ? "on" : "off");
+    gp_log("settings changed while running: MetalFX %s, HDR %s, Metal HUD %s", want_metalfx ? "on" : "off",
+           want_hdr ? "on" : "off", layer.developerHUDProperties ? "on" : "off");
 }
 
 static bool setting(const char *env, NSString *key)
@@ -62,6 +62,11 @@ void gp_present_setup(CAMetalLayer *layer, uint32_t game_w, uint32_t game_h)
     want_hdr = setting("GP_HDR", @"HDR");
     want_metalfx = setting("GP_METALFX", @"MetalFX");
     use_pass = want_hdr || want_metalfx;
+    /* Metal Performance HUD (frame rate, GPU time, memory): this layer's own, so it can be shown and hidden live,
+       unlike MTL_HUD_ENABLED, which is read once at launch */
+    bool hud = setting("GP_METAL_HUD", @"MetalHUD");
+    if (hud != (layer.developerHUDProperties != nil))
+        layer.developerHUDProperties = hud ? @{ @"mode": @"default" } : nil;
     uint32_t out_w = game_w, out_h = game_h;
     if (want_metalfx) {
         gp_window_pixel_size(gp_game_hwnd(), &out_w, &out_h);            /* the window's size in real pixels */
