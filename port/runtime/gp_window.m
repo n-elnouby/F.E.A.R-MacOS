@@ -217,6 +217,18 @@ static void update_capture(void)
 /* Make a window the full-screen game window, or back to a normal one. Used when the game creates its borderless
    window, and when its Direct3D device asks for full screen (D3DPRESENT_PARAMETERS.Windowed = FALSE), which is how
    F.E.A.R. asks for it: its window has a caption either way. */
+/* While the app is in front with a full-screen game: no menu bar or Dock, and the window above where they would be
+   (in case the system keeps them). Back to normal when another app is in front. */
+static void fullscreen_chrome(gwin *w)
+{
+    if (!w || !w->ns || gp_headless()) return;
+    bool front = w->fullscreen && NSApp.isActive;
+    NSApp.presentationOptions = front ? (NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar)
+                                      : NSApplicationPresentationDefault;
+    w->ns.level = front ? NSMainMenuWindowLevel + 1 : NSNormalWindowLevel;
+    if (front) [w->ns setFrame:NSScreen.mainScreen.frame display:YES];
+}
+
 static void set_fullscreen(gwin *w, bool on)
 {
     if (!w || !w->ns || w->fullscreen == on) return;
@@ -227,7 +239,8 @@ static void set_fullscreen(gwin *w, bool on)
         w->layer.contentsGravity = kCAGravityResizeAspect;      /* the picture keeps the game's shape */
         w->layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
         [w->ns setFrame:NSScreen.mainScreen.frame display:YES];
-        if (w->ns.isKeyWindow) NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+        fullscreen_chrome(w);
+        if (w->visible) [w->ns makeKeyAndOrderFront:nil];
         gp_log("full screen %.0fx%.0f points for a %dx%d game window", w->ns.frame.size.width, w->ns.frame.size.height, w->w, w->h);
     } else {
         w->ns.styleMask = (w->style & 0x00C00000u) ? (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable)
@@ -235,7 +248,7 @@ static void set_fullscreen(gwin *w, bool on)
         w->layer.contentsGravity = kCAGravityResize;
         [w->ns setContentSize:fit_points(w->w, w->h)];
         [w->ns center];
-        if (w->ns.isKeyWindow) NSApp.presentationOptions = NSApplicationPresentationDefault;
+        fullscreen_chrome(w);
         gp_log("windowed %dx%d", w->w, w->h);
     }
 }
@@ -359,6 +372,15 @@ static void key_event(uint32_t vk, uint32_t scan, bool extended, bool down, uint
 - (CALayer *)makeBackingLayer { return [CAMetalLayer layer]; }
 @end
 
+/* A borderless NSWindow can't become key by default: the full-screen game window would then never get
+   windowDidBecomeKey (so the menu bar and Dock stayed up) nor keyboard focus. */
+@interface GPWindow : NSWindow
+@end
+@implementation GPWindow
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+@end
+
 @interface GPWindowDelegate : NSObject <NSWindowDelegate>
 @end
 @implementation GPWindowDelegate
@@ -368,7 +390,7 @@ static void key_event(uint32_t vk, uint32_t scan, bool extended, bool down, uint
     gwin *g = win(game_hwnd);
     if (g && g->ns == n.object) {
         game_key = true;
-        if (g->fullscreen) NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+        fullscreen_chrome(g);
         update_capture();
     }
     if (game_hwnd) { post(game_hwnd, WM_ACTIVATEAPP, 1, 0); post(game_hwnd, WM_ACTIVATE, 1, 0); }
@@ -379,7 +401,6 @@ static void key_event(uint32_t vk, uint32_t scan, bool extended, bool down, uint
     if (g && g->ns == n.object) {
         game_key = false;
         update_capture();
-        if (g->fullscreen) NSApp.presentationOptions = NSApplicationPresentationDefault;
     }
     if (game_hwnd) { post(game_hwnd, WM_ACTIVATE, 0, 0); post(game_hwnd, WM_ACTIVATEAPP, 0, 0); }
 }
@@ -395,6 +416,10 @@ static void app_init(void)
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     [NSApp finishLaunching];
     delegate = [GPWindowDelegate new];
+    /* full-screen chrome follows the app coming to the front or going behind another (Cmd-Tab) */
+    for (NSNotificationName name in @[NSApplicationDidBecomeActiveNotification, NSApplicationDidResignActiveNotification])
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(NSNotification *n) { (void)n; fullscreen_chrome(win(game_hwnd)); }];
 }
 
 /* the launcher and the game share one NSApplication */
@@ -569,7 +594,7 @@ static uint32_t CreateWindowExA_(gp_thread *t)
                                                          : NSWindowStyleMaskBorderless;
         bool full = w->hwnd == game_hwnd && sm == NSWindowStyleMaskBorderless && want_fullscreen();
         NSSize pts = fit_points(w->w, w->h);
-        w->ns = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, pts.width, pts.height) styleMask:sm backing:NSBackingStoreBuffered defer:NO];
+        w->ns = [[GPWindow alloc] initWithContentRect:NSMakeRect(0, 0, pts.width, pts.height) styleMask:sm backing:NSBackingStoreBuffered defer:NO];
         w->ns.title = [NSString stringWithCString:(gstr(A(2)) ? gstr(A(2)) : "F.E.A.R.") encoding:NSWindowsCP1252StringEncoding];
         w->ns.delegate = delegate;
         w->ns.acceptsMouseMovedEvents = YES;
