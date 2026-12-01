@@ -202,6 +202,7 @@ static bool write_value(const char *path, const char *section, const char *key, 
 
 static uint32_t WritePrivateProfileStringA_(gp_thread *t)
 {
+    if (!A(0) || !A(3)) return 1;                       /* cache flush, as in WritePrivateProfileStringW */
     char *path = ini_path(gstr(A(3)));
     if (!path) { set_error(t, ERROR_PATH_NOT_FOUND); return 0; }
     pthread_mutex_lock(&ini_lock);
@@ -213,6 +214,9 @@ static uint32_t WritePrivateProfileStringA_(gp_thread *t)
 }
 static uint32_t WritePrivateProfileStringW_(gp_thread *t)
 {
+    /* Windows: a NULL section only flushes the profile cache (none here). F.E.A.R. does that after saving its
+       settings, and narrowing the NULL section read guest address 0. */
+    if (!A(0) || !A(3)) return 1;
     char *sec = narrow(A(0)), *key = A(1) ? narrow(A(1)) : NULL, *val = A(2) ? narrow(A(2)) : NULL, *file = narrow(A(3));
     char *path = ini_path(file);
     bool ok = false;
