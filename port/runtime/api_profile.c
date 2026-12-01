@@ -150,8 +150,12 @@ static uint32_t GetPrivateProfileStringW_(gp_thread *t)
 
 static bool write_value(const char *path, const char *section, const char *key, const char *value)
 {
+    /* Windows: section NULL only flushes the (here nonexistent) cache; key NULL deletes the section, value NULL
+       the key. The size used strlen(key) before that check, which crashed when F.E.A.R. deleted a section while
+       saving. */
+    if (!section) return true;
     char *text = read_all(path);
-    size_t cap = (text ? strlen(text) : 0) + strlen(section) + strlen(key) + (value ? strlen(value) : 0) + 64;
+    size_t cap = (text ? strlen(text) : 0) + strlen(section) + (key ? strlen(key) : 0) + (value ? strlen(value) : 0) + 64;
     char *out = malloc(cap);
     out[0] = 0;
     bool in = false, done = false, seen_section = false;
