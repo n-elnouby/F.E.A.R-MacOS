@@ -388,12 +388,24 @@ static uint32_t GetFileInformationByHandle_(gp_thread *t)
     return 1;
 }
 
+/* GP_TRACE_FILES=2 also logs directory work, existence checks and moves (the path from a save back to a failure) */
+static bool trace_dirs(void)
+{
+    static int tr = -1;
+    if (tr < 0) tr = getenv("GP_TRACE_FILES") && strcmp(getenv("GP_TRACE_FILES"), "2") == 0;
+    return tr;
+}
+
 static uint32_t file_attributes(gp_thread *t, const char *guest)
 {
     char *host = gp_path_to_host(guest);
     struct stat st;
-    if (!host || stat(host, &st)) { set_error(t, host ? errno_to_win(errno) : ERROR_PATH_NOT_FOUND); free(host); return 0xffffffffu; }
+    if (!host || stat(host, &st)) {
+        if (trace_dirs()) gp_log("GetFileAttributes(\"%s\") missing%s", guest, host ? "" : " (outside the guest view)");
+        set_error(t, host ? errno_to_win(errno) : ERROR_PATH_NOT_FOUND); free(host); return 0xffffffffu;
+    }
     free(host);
+    if (trace_dirs()) gp_log("GetFileAttributes(\"%s\") %s", guest, S_ISDIR(st.st_mode) ? "folder" : "file");
     return attributes(&st);
 }
 static uint32_t GetFileAttributesA_(gp_thread *t) { return file_attributes(t, gstr(A(0))); }
@@ -413,16 +425,22 @@ static uint32_t GetFileAttributesExA_(gp_thread *t)
 }
 static uint32_t SetFileAttributesA_(gp_thread *t) { return file_attributes(t, gstr(A(0))) != 0xffffffffu; }  /* no read-only/hidden bits on the host */
 
+static int mkdir_(const char *p) { return mkdir(p, 0755); }
 static uint32_t path_op(gp_thread *t, const char *guest, int (*op)(const char *))
 {
+    const char *name = op == mkdir_ ? "CreateDirectory" : op == rmdir ? "RemoveDirectory" : op == unlink ? "DeleteFile"
+                     : op == chdir ? "SetCurrentDirectory" : "path op";
     char *host = gp_path_to_host(guest);
-    if (!host) { set_error(t, ERROR_PATH_NOT_FOUND); return 0; }
+    if (!host) {
+        if (trace_dirs()) gp_log("%s(\"%s\") failed: outside the guest view", name, guest);
+        set_error(t, ERROR_PATH_NOT_FOUND); return 0;
+    }
     int r = op(host);
+    if (trace_dirs()) gp_log("%s(\"%s\") %s", name, guest, r ? strerror(errno) : "ok");
     if (r) set_error(t, errno_to_win(errno));
     free(host);
     return r == 0;
 }
-static int mkdir_(const char *p) { return mkdir(p, 0755); }
 static uint32_t CreateDirectoryA_(gp_thread *t) { return path_op(t, gstr(A(0)), mkdir_); }
 static uint32_t CreateDirectoryW_(gp_thread *t) { char *p = wide_to_utf8_guest(A(0)); uint32_t r = path_op(t, p, mkdir_); free(p); return r; }
 static uint32_t RemoveDirectoryA_(gp_thread *t) { return path_op(t, gstr(A(0)), rmdir); }
@@ -437,6 +455,7 @@ static uint32_t MoveFileA_(gp_thread *t)
     else if (!stat(b, &st)) set_error(t, ERROR_ALREADY_EXISTS);   /* MoveFile never replaces */
     else if (rename(a, b)) set_error(t, errno_to_win(errno));
     else ok = 1;
+    if (trace_dirs()) gp_log("MoveFile(\"%s\" -> \"%s\") %s", gstr(A(0)), gstr(A(1)), ok ? "ok" : "failed");
     free(a); free(b);
     return ok;
 }
@@ -465,6 +484,7 @@ static uint32_t CopyFileA_(gp_thread *t)
     }
     ok = 1;
 done:
+    if (trace_dirs()) gp_log("CopyFile(\"%s\" -> \"%s\") %s", gstr(A(0)), gstr(A(1)), ok ? "ok" : "failed");
     if (in >= 0) close(in);
     if (out >= 0) close(out);
     free(a); free(b);
@@ -575,9 +595,29 @@ static uint32_t FindFirstFileA_(gp_thread *t)
     if (slash) { snprintf(dir, sizeof dir, "%.*s", (int)(slash - g), g); if (!dir[0] || dir[strlen(dir) - 1] == ':') strcat(dir, "\\"); }
     else snprintf(dir, sizeof dir, ".");
     char *host = gp_path_to_host(dir);
-    DIR *d = host ? opendir(host) : NULL;
-    if (!d) { free(host); set_error(t, ERROR_PATH_NOT_FOUND); return 0xffffffffu; }
     const char *pat = slash ? slash + 1 : g;
+    if (!host && strlen(dir) == 3 && dir[1] == ':') {
+        /* The drive root isn't on the host, but the guest's own top folders are: games check that C:\FEARUSER
+           exists (FindFirstFile on the folder itself) before creating the folders below it, and gave up when it
+           "didn't" (CreateDirectory then fails with "already exists"), so no profile or save folder was ever made. */
+        const char *root = !strcasecmp(pat, &GUEST_USER_DIR[3]) ? user_root()
+                         : !strcasecmp(pat, &GUEST_GAME_DIR[3]) ? gp_game_dir : NULL;
+        struct stat st;
+        if (root && !stat(root, &st)) {
+            gaddr data = A(1);
+            memset(G(data), 0, 320);
+            wr32(data, attributes(&st));
+            wr64(data + 4, to_filetime(st.st_birthtimespec)); wr64(data + 12, to_filetime(st.st_atimespec));
+            wr64(data + 20, to_filetime(st.st_mtimespec));
+            snprintf((char *)G(data + 44), 260, "%s", !strcasecmp(pat, &GUEST_USER_DIR[3]) ? &GUEST_USER_DIR[3] : &GUEST_GAME_DIR[3]);
+            if (trace_dirs()) gp_log("FindFirstFile(\"%s\") guest top folder", g);
+            DIR *none = opendir("/var/empty");                   /* FindNextFile: nothing more */
+            if (none) return gp_handle_new((gp_handle){ .type = H_FIND, .fd = -1, .path = strdup("/var/empty"), .pattern = strdup("*"), .dir = none });
+        }
+    }
+    DIR *d = host ? opendir(host) : NULL;
+    if (trace_dirs()) gp_log("FindFirstFile(\"%s\") %s", g, d ? "searching" : "no such folder");
+    if (!d) { free(host); set_error(t, ERROR_PATH_NOT_FOUND); return 0xffffffffu; }
     /* Windows "*.*" matches every name, including ones without a dot */
     gp_handle h = { .type = H_FIND, .fd = -1, .path = host, .pattern = strdup(strcmp(pat, "*.*") ? pat : "*"), .dir = d };
     if (!find_next(&h, A(1))) {
