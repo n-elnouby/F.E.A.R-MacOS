@@ -378,6 +378,7 @@ static uint32_t Present_(gp_thread *t)
     if (D.layer) {
         uint32_t cw, ch;
         gp_window_client_size(D.hwnd, &cw, &ch);
+        gp_present_reload_if_needed(D.layer, D.width, D.height);
         drawable = [D.layer nextDrawable];
         if (!drawable) gp_log("Present: no drawable available");
     }

@@ -3,12 +3,15 @@
    MetalFX: spatial upscale of the back buffer to the window's pixel size (Apple's MetalFX, Metal 4).
    HDR:     F.E.A.R. renders standard-dynamic-range colour only, so this is an inverse tone map ("expanded SDR"): the
             drawable is extended-range linear and bright parts are stretched into the display's extra headroom.
-   Settings: the launcher's preferences (NSUserDefaults "MetalFX", "HDR"), or GP_METALFX / GP_HDR = 0 or 1. */
+   Settings: the launcher's preferences (NSUserDefaults "MetalFX", "HDR"), or GP_METALFX / GP_HDR = 0 or 1.
+   Live changes: another app (Sessionist's in-game menu) writes the preferences and posts the distributed
+   notification "<bundle id>.settingsChanged"; the next frame re-reads them and reconfigures the layer. */
 #import <AppKit/AppKit.h>
 #import <MetalFX/MetalFX.h>
 #include "gp_present.h"
 #include "gp_d3d9_state.h"
 #include "gp_window.h"
+#include <stdatomic.h>
 
 static bool want_hdr, want_metalfx, use_pass;
 static id<MTL4Compiler> compiler;
@@ -20,6 +23,32 @@ static MTLPixelFormat pipeline_format;
 static id<MTL4ArgumentTable> table;
 static id<MTLSamplerState> sampler;
 
+static atomic_bool settings_changed;
+
+static void watch_settings(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *name = [NSString stringWithFormat:@"%@.settingsChanged", NSBundle.mainBundle.bundleIdentifier ?: @"local.gameport.fear"];
+        dispatch_async(dispatch_get_main_queue(), ^{     /* distributed notifications arrive through the main run loop */
+            [NSDistributedNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
+                (void)n;
+                atomic_store(&settings_changed, true);
+            }];
+        });
+    });
+}
+
+void gp_present_reload_if_needed(CAMetalLayer *layer, uint32_t game_w, uint32_t game_h)
+{
+    if (!layer || !atomic_exchange(&settings_changed, false)) return;
+    CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);   /* drop the cached copy of the preferences */
+    bool hdr = want_hdr, metalfx = want_metalfx;
+    gp_present_setup(layer, game_w, game_h);
+    if (hdr != want_hdr || metalfx != want_metalfx)
+        gp_log("settings changed while running: MetalFX %s, HDR %s", want_metalfx ? "on" : "off", want_hdr ? "on" : "off");
+}
+
 static bool setting(const char *env, NSString *key)
 {
     const char *e = getenv(env);
@@ -29,6 +58,7 @@ static bool setting(const char *env, NSString *key)
 
 void gp_present_setup(CAMetalLayer *layer, uint32_t game_w, uint32_t game_h)
 {
+    watch_settings();
     want_hdr = setting("GP_HDR", @"HDR");
     want_metalfx = setting("GP_METALFX", @"MetalFX");
     use_pass = want_hdr || want_metalfx;
@@ -46,6 +76,9 @@ void gp_present_setup(CAMetalLayer *layer, uint32_t game_w, uint32_t game_h)
         CGColorSpaceRelease(cs);
         CGFloat headroom = NSScreen.mainScreen.maximumExtendedDynamicRangeColorComponentValue;
         gp_log("HDR (expanded SDR) on; display headroom %.2fx%s", headroom, headroom <= 1.05 ? " (this display has no HDR headroom: no visible effect)" : "");
+    } else {                                                             /* HDR switched off while running */
+        layer.wantsExtendedDynamicRangeContent = NO;
+        layer.colorspace = NULL;
     }
     if (want_metalfx) gp_log("MetalFX spatial upscaling %ux%u -> %ux%u", game_w, game_h, out_w, out_h);
 }
