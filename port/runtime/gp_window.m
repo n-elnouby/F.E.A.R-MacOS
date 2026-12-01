@@ -194,16 +194,17 @@ static void global_to_game(CGPoint p, int32_t *gx, int32_t *gy)
     *gy = w->y + (int32_t)lround((p.y - oy) / sy);
 }
 
-/* Pointer capture: while the game window is in front and the game hides the pointer or clips it, macOS stops
+/* Pointer capture: while the game window is in front and the game clips the pointer (ClipCursor), macOS stops
    moving the pointer at all (the game reads relative motion from the events), so it can't drift out of the
-   window onto the wallpaper or another app. */
+   window onto the wallpaper or another app. Not for a merely hidden pointer: F.E.A.R.'s menus hide it and draw
+   their own cursor from GetCursorPos, which needs the real pointer to move. Full screen keeps it on the game. */
 static int32_t cursor_count;
 static bool clip_requested, game_key;
 static void update_capture(void)
 {
     if (gp_headless()) return;
     static bool captured;
-    bool want = game_key && (clip_requested || cursor_count < 0);
+    bool want = game_key && clip_requested;
     if (want == captured) return;
     captured = want;
     CGAssociateMouseAndMouseCursorPosition(want ? false : true);
@@ -211,6 +212,41 @@ static void update_capture(void)
         gwin *w = win(game_hwnd);
         if (w) CGWarpMouseCursorPosition(game_to_global(w->x + w->w / 2, w->y + w->h / 2));
     }
+}
+
+/* Make a window the full-screen game window, or back to a normal one. Used when the game creates its borderless
+   window, and when its Direct3D device asks for full screen (D3DPRESENT_PARAMETERS.Windowed = FALSE), which is how
+   F.E.A.R. asks for it: its window has a caption either way. */
+static void set_fullscreen(gwin *w, bool on)
+{
+    if (!w || !w->ns || w->fullscreen == on) return;
+    w->fullscreen = on;
+    if (on) {
+        w->ns.styleMask = NSWindowStyleMaskBorderless;
+        w->ns.backgroundColor = NSColor.blackColor;
+        w->layer.contentsGravity = kCAGravityResizeAspect;      /* the picture keeps the game's shape */
+        w->layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+        [w->ns setFrame:NSScreen.mainScreen.frame display:YES];
+        if (w->ns.isKeyWindow) NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+        gp_log("full screen %.0fx%.0f points for a %dx%d game window", w->ns.frame.size.width, w->ns.frame.size.height, w->w, w->h);
+    } else {
+        w->ns.styleMask = (w->style & 0x00C00000u) ? (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable)
+                                                  : NSWindowStyleMaskBorderless;
+        w->layer.contentsGravity = kCAGravityResize;
+        [w->ns setContentSize:fit_points(w->w, w->h)];
+        [w->ns center];
+        if (w->ns.isKeyWindow) NSApp.presentationOptions = NSApplicationPresentationDefault;
+        gp_log("windowed %dx%d", w->w, w->h);
+    }
+}
+
+/* The Direct3D device was created or reset: full screen follows its Windowed flag (and the launcher's setting). */
+void gp_window_device_mode(uint32_t h, bool windowed)
+{
+    gwin *w = win(h);
+    if (!w || gp_headless()) return;
+    bool full = want_fullscreen() && (!windowed || !(w->style & 0x00C00000u));
+    set_fullscreen(w, full);
 }
 
 uint32_t gp_game_hwnd(void) { return game_hwnd; }
@@ -531,11 +567,9 @@ static uint32_t CreateWindowExA_(gp_thread *t)
         app_init();
         NSWindowStyleMask sm = (w->style & 0x00C00000u) ? (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable)
                                                          : NSWindowStyleMaskBorderless;
-        w->fullscreen = w->hwnd == game_hwnd && sm == NSWindowStyleMaskBorderless && want_fullscreen();
+        bool full = w->hwnd == game_hwnd && sm == NSWindowStyleMaskBorderless && want_fullscreen();
         NSSize pts = fit_points(w->w, w->h);
-        NSRect frame = w->fullscreen ? NSScreen.mainScreen.frame : NSMakeRect(0, 0, pts.width, pts.height);
-        pts = frame.size;
-        w->ns = [[NSWindow alloc] initWithContentRect:frame styleMask:sm backing:NSBackingStoreBuffered defer:NO];
+        w->ns = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, pts.width, pts.height) styleMask:sm backing:NSBackingStoreBuffered defer:NO];
         w->ns.title = [NSString stringWithCString:(gstr(A(2)) ? gstr(A(2)) : "F.E.A.R.") encoding:NSWindowsCP1252StringEncoding];
         w->ns.delegate = delegate;
         w->ns.acceptsMouseMovedEvents = YES;
@@ -543,16 +577,8 @@ static uint32_t CreateWindowExA_(gp_thread *t)
         w->view.wantsLayer = YES;
         w->layer = (CAMetalLayer *)w->view.layer;
         w->ns.contentView = w->view;
-        if (w->fullscreen) {
-            /* the picture keeps the game's shape; the rest of the screen is black */
-            w->ns.backgroundColor = NSColor.blackColor;
-            w->layer.contentsGravity = kCAGravityResizeAspect;
-            w->layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-            [w->ns setFrame:NSScreen.mainScreen.frame display:NO];
-            gp_log("full screen %.0fx%.0f points for a %dx%d game window", frame.size.width, frame.size.height, w->w, w->h);
-        } else {
-            [w->ns center];
-        }
+        [w->ns center];
+        if (full) set_fullscreen(w, true);
     }
     /* creation messages, synchronously like Windows */
     gaddr cs = gp_heap_alloc(48, true);

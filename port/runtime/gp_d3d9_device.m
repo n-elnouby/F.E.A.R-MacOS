@@ -117,6 +117,8 @@ static void read_present_parameters(gaddr pp)
 
 static void setup_layer(void)
 {
+    extern void gp_window_device_mode(uint32_t h, bool windowed);
+    gp_window_device_mode(D.hwnd, D.windowed != 0);        /* full screen before the drawable is sized */
     CAMetalLayer *layer = (__bridge CAMetalLayer *)gp_window_metal_layer(D.hwnd);
     D.layer = layer;
     if (!layer) return;                                     /* headless: offscreen only */
